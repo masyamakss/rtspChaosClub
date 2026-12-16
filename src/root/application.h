@@ -1,35 +1,14 @@
-#ifndef APPLICATION_H
-#define APPLICATION_H
+#pragma once
 
-#include "webserver.h"
-#include "webviewwindow.h"
-#include "embeddedresources.h"
-#include "streamcontroller.h"
-#include "gst/gst.h"
-
-
-class Application
-{
-public:
-    Application();
-    ~Application();
-    Application& operator=(const Application&) = delete;
-    Application(const Application&) = delete;
-
-    int startLaboratory();
-
-private:
-
-    InfoBus m_infoBus;
-    
-    WebServer* m_server = nullptr;
-
-    WebViewWindow window;
-
-   
-
-    StreamController streamController;
-
+struct Options {
+    int httpPort = 47774;
+    int rtspPort = 34345;
+    bool demo = false;
+#ifdef CHAOS_DESKTOP
+    bool headless = false;
+#else
+    bool headless = true;
+#endif
 };
 
-#endif // APPLICATION_H
+int run(const Options&);

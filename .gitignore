@@ -32,3 +32,6 @@ Testing/
 # OS metadata
 .DS_Store
 Thumbs.db
+
+out/
+__pycache__/

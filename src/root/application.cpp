@@ -1,62 +1,36 @@
 #include "application.h"
+#include "rtspserver.h"
+#include "webserver.h"
+#ifdef CHAOS_DESKTOP
+#include "webviewwindow.h"
+#endif
 
-Application::Application() : m_infoBus(), m_server(new WebServer(&m_infoBus)), window(&m_infoBus), streamController(&m_infoBus)
-{}
+#include <csignal>
+#include <iostream>
 
-Application::~Application()
-{
-    m_server->stop();
-    delete m_server;
+namespace {
+volatile std::sig_atomic_t interrupted = 0;
+void interrupt(int) { interrupted = 1; }
 }
 
-int Application::startLaboratory()
-{
-    GError* gstError = nullptr;
-
-    if (!gst_init_check(nullptr, nullptr, &gstError))
-    {
-        std::string error = "GStreamer ran into a problem during start";
-
-        if (gstError != nullptr)
-        {
-            error = gstError->message;
-            g_error_free(gstError);
-            gstError = nullptr;
-        }
-
-        std::cerr << error << '\n';
-
-        window.openErrorPage();
+int run(const Options& opts) {
+    std::signal(SIGPIPE, SIG_IGN);
+    RtspServer backend(opts.rtspPort);
+    StreamController streams(backend);
+    if (opts.demo) streams.create({}, true);
+    WebServer web(streams, opts.httpPort);
+#ifdef CHAOS_DESKTOP
+    if (!opts.headless) {
+        WebViewWindow window;
+        window.openUrl(web.url());
         window.run();
-        return 1;
+        return 0;
     }
-
-    const int serverStartResult = m_server->start();
-
-    const int status = serverStartResult & 0xFF;
-
-    if (status != WebServer::StartSuccess)
-    {
-        std::cerr << "Failed to start web server. Code: "
-                  << status << '\n';
-
-        return status;
-    }
-
-    if ((serverStartResult & WebServer::StartPortChanged) != 0)
-    {
-        std::cout << "Preferred port was unavailable.\n";
-    }
-
-    const std::string url =
-    "http://127.0.0.1:" +
-    std::to_string(m_server->port()) +
-    "/";
-
-    std::cout << "Web server: " << url << '\n';
-
-    window.openUrl(url);
-    window.run();
-
+#endif
+    std::signal(SIGTERM, interrupt);
+    std::signal(SIGINT, interrupt);
+    std::cout << "Dashboard " << web.url() << "\nRTSP rtsp://127.0.0.1:" << backend.port()
+              << (opts.demo ? "/stream-1" : "") << std::endl;
+    while (!interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(100));
     return 0;
 }

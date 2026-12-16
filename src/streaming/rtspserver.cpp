@@ -1,366 +1,162 @@
 #include "rtspserver.h"
+#include "frame_feeder.h"
 
-RtspServer::RtspServer()
-{
-    m_context = g_main_context_new();
+#include <algorithm>
+#include <sstream>
 
-    m_loop = g_main_loop_new(m_context, false);
+namespace {
+struct Session {
+    Session(GstRTSPMedia* owner, GstAppSrc* src, const SourceConfig& config,
+            const std::shared_ptr<StreamStatistics>& stats) : feeder(src, config, stats) {
+        g_weak_ref_init(&media, owner);
+    }
+    ~Session() { g_weak_ref_clear(&media); }
 
-    m_server = gst_rtsp_server_new();
-
-    gst_rtsp_server_set_service(m_server, "34345");
-
-    m_mountPoints = gst_rtsp_server_get_mount_points(m_server);
-
-    m_attachId = gst_rtsp_server_attach(m_server, m_context);
-
-    if (m_attachId == 0)
-    {
-        return;
+    void close() {
+        feeder.stop();
+        if (auto* object = g_weak_ref_get(&media)) {
+            gst_rtsp_media_unprepare(GST_RTSP_MEDIA(object));
+            g_object_unref(object);
+        }
     }
 
-    m_thread = std::thread([this]()
-    {
-        g_main_loop_run(m_loop);
+    GWeakRef media;
+    FrameFeeder feeder;
+};
+
+template<class T>
+void release(gpointer data, GClosure*) {
+    delete static_cast<std::shared_ptr<T>*>(data);
+}
+
+void unprepared(GstRTSPMedia*, gpointer data) {
+    (*static_cast<std::shared_ptr<Session>*>(data))->feeder.stop();
+}
+
+gboolean cleanSessions(gpointer data) {
+    auto* pool = gst_rtsp_server_get_session_pool(GST_RTSP_SERVER(data));
+    gst_rtsp_session_pool_cleanup(pool);
+    g_object_unref(pool);
+    return G_SOURCE_CONTINUE;
+}
+
+void checkPlugins() {
+    gst_init(nullptr, nullptr);
+    for (auto* name : {"appsrc", "videoconvert", "x264enc", "rtph264pay"}) {
+        auto* factory = gst_element_factory_find(name);
+        if (!factory) throw std::runtime_error(std::string("Missing GStreamer element: ") + name);
+        gst_object_unref(factory);
+    }
+}
+} // namespace
+
+// The signal closure keeps the mount alive across remove_factory(). The mount
+// only holds weak sessions, so finalized media cannot form an ownership cycle.
+struct RtspServer::Mount {
+    SourceConfig config;
+    std::shared_ptr<StreamStatistics> stats;
+    std::mutex mutex;
+    bool closed = false;
+    std::vector<std::weak_ptr<Session>> sessions;
+};
+
+RtspServer::RtspServer(int requested) {
+    checkPlugins();
+    context_ = g_main_context_new();
+    server_ = gst_rtsp_server_new();
+    gst_rtsp_server_set_address(server_, "127.0.0.1");
+    gst_rtsp_server_set_service(server_, std::to_string(requested).c_str());
+    if (!gst_rtsp_server_attach(server_, context_)) {
+        g_object_unref(server_);
+        g_main_context_unref(context_);
+        throw std::runtime_error("Cannot bind RTSP port " + std::to_string(requested));
+    }
+    mounts_ = gst_rtsp_server_get_mount_points(server_);
+    auto* timer = g_timeout_source_new_seconds(5);
+    g_source_set_callback(timer, cleanSessions, server_, nullptr);
+    g_source_attach(timer, context_);
+    g_source_unref(timer);
+    thread_ = std::thread([this] {
+        g_main_context_push_thread_default(context_);
+        while (!done_) g_main_context_iteration(context_, TRUE);
+        g_main_context_pop_thread_default(context_);
     });
 }
 
-RtspServer::~RtspServer()
-{
-    if (m_loop != nullptr)
-    {
-        g_main_loop_quit(m_loop);
-    }
-
-    if (m_thread.joinable())
-    {
-        m_thread.join();
-    }
-
-        if (m_attachId != 0 && m_context != nullptr)
-    {
-        GSource* source =
-            g_main_context_find_source_by_id(
-                m_context,
-                m_attachId
-            );
-
-        if (source != nullptr)
-        {
-            g_source_destroy(source);
-        }
-
-        m_attachId = 0;
-    }
-    
-    if (m_mountPoints != nullptr)
-    {
-        for (auto& sourcePair : m_sources)
-        {
-            const std::string& mountPoint = sourcePair.first;
-            RtspSourceData& sourceData = sourcePair.second;
-
-            if (sourceData.factory != nullptr)
-            {
-                g_object_unref(sourceData.factory);
-                sourceData.factory = nullptr;
-            }
-        }
-
-        m_sources.clear();
-
-        g_object_unref(m_mountPoints);
-        m_mountPoints = nullptr;
-    }
-
-    if (m_server != nullptr)
-    {
-        g_object_unref(m_server);
-        m_server = nullptr;
-    }
-
-    if (m_loop != nullptr)
-    {
-        g_main_loop_unref(m_loop);
-        m_loop = nullptr;
-    }
-
-    if (m_context != nullptr)
-    {
-        g_main_context_unref(m_context);
-        m_context = nullptr;
-    }
+int RtspServer::port() const {
+    return gst_rtsp_server_get_bound_port(server_);
 }
 
-
-bool RtspServer::addSource(const std::string& mountPoint, const CreateSourceCommand& configInfo, std::weak_ptr<StreamStatistics> streamStatistics)
-{
-    if (m_sources.find(mountPoint) != m_sources.end())
-    {
-        return false;
-    }
-
-    RtspSourceData sourceData{};
-    sourceData.factory = gst_rtsp_media_factory_new();
-    sourceData.mountPoint = mountPoint;
-    sourceData.configInfo = configInfo;
-    sourceData.statistics = streamStatistics;
-
-    gst_rtsp_media_factory_set_shared(sourceData.factory, true);
-
-    gst_rtsp_media_factory_set_launch(
-        sourceData.factory,
-        "( appsrc name=source "
-        "! videoconvert "
-        "! x264enc tune=zerolatency "
-        "! rtph264pay name=pay0 pt=96 )"
-    );
-
-    g_signal_connect(sourceData.factory, "media-configure", G_CALLBACK(&RtspServer::onMediaConfigure), this);
-
-    m_sources.emplace(mountPoint, std::move(sourceData));
-    
-    return true;
+RtspServer::~RtspServer() {
+    while (!active_.empty()) unmount(active_.begin()->first);
+    done_ = true;
+    g_main_context_wakeup(context_);
+    thread_.join();
+    auto* clients = gst_rtsp_server_client_filter(server_, nullptr, nullptr);
+    for (auto* it = clients; it; it = it->next)
+        gst_rtsp_client_close(GST_RTSP_CLIENT(it->data));
+    g_list_free_full(clients, g_object_unref);
+    g_main_context_unref(context_);
+    g_object_unref(mounts_);
+    g_object_unref(server_);
 }
 
-bool RtspServer::startSource(const std::string& mountPoint)
-{
-    auto it = m_sources.find(mountPoint);
-
-    if (it == m_sources.end())
-    {
-        return false;
-    }
-
-    RtspSourceData& sourceData = it->second;
-
-    if (sourceData.factory == nullptr || sourceData.mounted)
-    {
-        return false;
-    }
-
-    g_object_ref(sourceData.factory);
-
-    gst_rtsp_mount_points_add_factory(m_mountPoints, mountPoint.c_str(), sourceData.factory);
-
-    std::cerr << "cubeSpeed = " << sourceData.configInfo.cubeSpeed
-        << ", backgroundSpeed = " << sourceData.configInfo.backgroundSpeed
-        << '\n';
-
-    sourceData.mounted = true;
-    return true;
+void RtspServer::mount(const std::string& path, const SourceConfig& config,
+                       std::shared_ptr<StreamStatistics> stats) {
+    auto state = std::make_shared<Mount>();
+    state->config = config;
+    state->stats = std::move(stats);
+    std::ostringstream launch;
+    launch << "( appsrc name=source is-live=true format=time do-timestamp=true "
+              "block=false max-bytes=0 max-buffers=2 leaky-type=downstream "
+              "caps=video/x-raw,format=BGR,width=" << config.width << ",height=" << config.height
+           << ",framerate=30/1 ! videoconvert ! video/x-raw,format=I420 ! "
+              "x264enc tune=zerolatency speed-preset=ultrafast key-int-max=30 bitrate=2500 ! "
+              "rtph264pay name=pay0 pt=96 config-interval=1 )";
+    auto* factory = gst_rtsp_media_factory_new();
+    gst_rtsp_media_factory_set_shared(factory, TRUE);
+    gst_rtsp_media_factory_set_launch(factory, launch.str().c_str());
+    g_signal_connect_data(factory, "media-configure", G_CALLBACK(configure),
+                          new std::shared_ptr<Mount>(state), release<Mount>, GConnectFlags(0));
+    active_.emplace(path, std::move(state));
+    gst_rtsp_mount_points_add_factory(mounts_, path.c_str(), factory); // takes ownership
 }
 
-void RtspServer::onMediaConfigure(GstRTSPMediaFactory* factory, GstRTSPMedia* media, gpointer userData)
-{
-    RtspServer* server = static_cast<RtspServer*>(userData);
-    GstElement* pipeline = gst_rtsp_media_get_element(media);
-
-    if (pipeline == nullptr)
-    {
-        return;
-    }
-
-    RtspSourceData* sourceData = nullptr;
-
-    for (auto& sourcePair : server->m_sources)
-    {
-        if (sourcePair.second.factory == factory)
-        {
-            sourceData = &sourcePair.second;
-            break;
-        }
-    }
-
-    if (sourceData == nullptr)
-    {
-        gst_object_unref(pipeline);
-        return;
-    }
-
-    sourceData->media = media;
-    
-    g_signal_connect(media, "unprepared", G_CALLBACK(&RtspServer::onMediaUnprepared), server);
-
-    GstElement* appsrc = gst_bin_get_by_name(GST_BIN(pipeline), "source");
-
-    if (appsrc == nullptr)
-    {
-        gst_object_unref(pipeline);
-        return;
-    }
-
-    std::cerr << "appsrc найден\n";
-
-    const std::string& resolution = sourceData->configInfo.resolution;
-
-    const std::size_t separator = resolution.find('x');
-
-    if (separator == std::string::npos)
-    {
-        gst_object_unref(appsrc);
-        gst_object_unref(pipeline);
-        return;
-    }
-
-    const int width = std::stoi(resolution.substr(0, separator));
-
-    const int height = std::stoi(resolution.substr(separator + 1));
-
-    g_object_set(appsrc, "is-live", TRUE, "format", GST_FORMAT_TIME, "do-timestamp", TRUE, nullptr);
-
-    GstCaps* frameInfo = gst_caps_new_simple("video/x-raw", "format", G_TYPE_STRING, "BGR", "width", G_TYPE_INT, width,
-                            "height", G_TYPE_INT, height, "framerate", GST_TYPE_FRACTION, 30, 1, nullptr);
-
-    gst_app_src_set_caps(GST_APP_SRC(appsrc), frameInfo);
-
-    sourceData->appsrcData = GST_APP_SRC(appsrc);
-
-    sourceData->generator = std::make_unique<SyntheticVideoGenerator>(width, height, sourceData->configInfo.cubeSpeed, sourceData->configInfo.backgroundSpeed, sourceData->statistics);
-    sourceData->feeder = std::make_unique<FrameFeeder>(sourceData->generator.get(), sourceData->appsrcData, sourceData->statistics);
-
-    sourceData->generator->start();
-    sourceData->feeder->start();
-
-    gst_caps_unref(frameInfo);
-
+void RtspServer::configure(GstRTSPMediaFactory*, GstRTSPMedia* media, gpointer data) {
+    auto state = *static_cast<std::shared_ptr<Mount>*>(data);
+    auto* pipeline = gst_rtsp_media_get_element(media);
+    auto* source = gst_bin_get_by_name(GST_BIN(pipeline), "source");
     gst_object_unref(pipeline);
+    if (!source) return;
+
+    std::lock_guard lock(state->mutex);
+    if (state->closed) {
+        gst_app_src_end_of_stream(GST_APP_SRC(source));
+        gst_object_unref(source);
+        return;
+    }
+    auto session = std::make_shared<Session>(media, GST_APP_SRC(source), state->config, state->stats);
+    auto& sessions = state->sessions;
+    sessions.erase(std::remove_if(sessions.begin(), sessions.end(),
+                                  [](const auto& ptr) { return ptr.expired(); }), sessions.end());
+    sessions.emplace_back(session);
+    g_signal_connect_data(media, "unprepared", G_CALLBACK(unprepared),
+                          new std::shared_ptr<Session>(session), release<Session>, GConnectFlags(0));
 }
 
-void RtspServer::onMediaUnprepared(GstRTSPMedia* media, gpointer userData)
-{
-    RtspServer* server = static_cast<RtspServer*>(userData);
-
-    for (auto& sourcePair : server->m_sources)
+void RtspServer::unmount(const std::string& path) {
+    auto it = active_.find(path);
+    if (it == active_.end()) return;
+    auto state = it->second;
+    gst_rtsp_mount_points_remove_factory(mounts_, path.c_str());
+    active_.erase(it);
+    std::vector<std::weak_ptr<Session>> sessions;
     {
-        RtspSourceData& sourceData = sourcePair.second;
-
-        if (sourceData.media != media)
-        {
-            continue;
-        }
-
-        if (sourceData.feeder)
-        {
-            sourceData.feeder->stop();
-            sourceData.feeder.reset();
-        }
-
-        if (sourceData.generator)
-        {
-            sourceData.generator->stop();
-            sourceData.generator.reset();
-        }
-
-        if (sourceData.appsrcData != nullptr)
-        {
-            gst_object_unref(sourceData.appsrcData);
-            sourceData.appsrcData = nullptr;
-        }
-
-        sourceData.media = nullptr;
-
-        break;
+        std::lock_guard lock(state->mutex);
+        state->closed = true;
+        sessions.swap(state->sessions);
     }
-}
-
-bool RtspServer::removeSource(const std::string& mountPoint)
-{
-    std::cerr << "[removeSource] entered: "
-              << mountPoint << '\n';
-
-    auto it = m_sources.find(mountPoint);
-
-    if (it == m_sources.end())
-    {
-        std::cerr << "[removeSource] source not found\n";
-        return false;
-    }
-
-    RtspSourceData& sourceData = it->second;
-
-    std::cerr << "[removeSource] factory = "
-              << sourceData.factory
-              << ", media = "
-              << sourceData.media
-              << ", mounted = "
-              << sourceData.mounted
-              << '\n';
-
-    if (sourceData.factory == nullptr || !sourceData.mounted)
-    {
-        std::cerr << "[removeSource] invalid source state\n";
-        return false;
-    }
-
-
-    std::cerr << "[removeSource] before remove_factory\n";
-
-    gst_rtsp_mount_points_remove_factory(
-        m_mountPoints,
-        sourceData.mountPoint.c_str()
-    );
-
-    std::cerr << "[removeSource] after remove_factory\n";
-
-
-    if (sourceData.feeder)
-    {
-        std::cerr << "[removeSource] before feeder stop\n";
-
-        sourceData.feeder->stop();
-
-        std::cerr << "[removeSource] after feeder stop\n";
-    }
-    else
-    {
-        std::cerr << "[removeSource] feeder == nullptr\n";
-    }
-
-
-    if (sourceData.generator)
-    {
-        std::cerr << "[removeSource] before generator stop\n";
-
-        sourceData.generator->stop();
-
-        std::cerr << "[removeSource] after generator stop\n";
-    }
-    else
-    {
-        std::cerr << "[removeSource] generator == nullptr\n";
-    }
-
-
-    if (sourceData.media != nullptr)
-    {
-        std::cerr << "[removeSource] before media unprepare\n";
-
-        gst_rtsp_media_unprepare(sourceData.media);
-
-        std::cerr << "[removeSource] after media unprepare\n";
-    }
-    else
-    {
-        std::cerr << "[removeSource] media == nullptr, skip unprepare\n";
-    }
-
-
-    std::cerr << "[removeSource] before factory unref\n";
-
-    g_object_unref(sourceData.factory);
-
-    sourceData.factory = nullptr;
-
-    std::cerr << "[removeSource] after factory unref\n";
-
-
-    std::cerr << "[removeSource] before erase\n";
-
-    m_sources.erase(it);
-
-    std::cerr << "[removeSource] after erase\n";
-    std::cerr << "[removeSource] finished\n";
-
-    return true;
+    // unprepare() may synchronously emit "unprepared". Hold no mount lock here.
+    for (auto& weak : sessions)
+        if (auto session = weak.lock()) session->close();
 }

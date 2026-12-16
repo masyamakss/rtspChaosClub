@@ -1,56 +1,28 @@
 #pragma once
 
-#include <iostream>
-#include "thread"
-#include "unordered_map"
+#include <atomic>
+#include <thread>
+#include <gst/rtsp-server/rtsp-server.h>
 
-#include "sourcecommands.h"
-#include "frame_feeder.h"
-#include "stream_statistics.h"
+#include "streamcontroller.h"
 
-#include "gst/rtsp-server/rtsp-server.h"
-#include <gst/app/gstappsrc.h>
-
-struct RtspSourceData
-{
-    GstRTSPMediaFactory* factory = nullptr;
-    GstRTSPMedia* media = nullptr;
-    GstAppSrc* appsrcData = nullptr;
-    
-    bool mounted = false;
-    std::string mountPoint;
-    CreateSourceCommand configInfo;
-
-    std::unique_ptr<SyntheticVideoGenerator> generator;
-    std::unique_ptr<FrameFeeder> feeder;
-
-    std::weak_ptr<StreamStatistics> statistics;
-};
-
-
-class RtspServer
-{
+class RtspServer final : public Transport {
 public:
-    RtspServer();
-    ~RtspServer();
+    explicit RtspServer(int port);
+    ~RtspServer() override;
 
-    bool addSource(const std::string& mountPoint, const CreateSourceCommand& configInfo, std::weak_ptr<StreamStatistics> streamStatistics);
-    bool startSource(const std::string& mountPoint);
-    bool removeSource(const std::string& mountPoint);
+    void mount(const std::string&, const SourceConfig&, std::shared_ptr<StreamStatistics>) override;
+    void unmount(const std::string&) override;
+    int port() const override;
 
 private:
-    GstRTSPServer* m_server = nullptr;
-    GstRTSPMountPoints* m_mountPoints = nullptr;
+    struct Mount;
+    static void configure(GstRTSPMediaFactory*, GstRTSPMedia*, gpointer);
 
-    GMainContext* m_context = nullptr;
-    GMainLoop* m_loop = nullptr;
-
-    std::thread m_thread;
-
-    guint m_attachId = 0;
-
-    std::unordered_map<std::string, RtspSourceData> m_sources;
-
-    static void onMediaConfigure(GstRTSPMediaFactory* factory, GstRTSPMedia* media, gpointer userData);
-    static void onMediaUnprepared(GstRTSPMedia* media, gpointer userData);
+    GstRTSPServer* server_ = nullptr;
+    GstRTSPMountPoints* mounts_ = nullptr;
+    GMainContext* context_ = nullptr;
+    std::atomic<bool> done_{false};
+    std::thread thread_;
+    std::map<std::string, std::shared_ptr<Mount>> active_;
 };

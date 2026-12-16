@@ -1,66 +1,17 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
-#include <vector>
-#include "stream_statistics.h"
 
-struct CreateSourceCommand
-{
-    std::uint64_t requestId;
+using StreamId = std::uint64_t;
 
-    std::string mode;
-    std::string resolution;
+struct SourceConfig {
+    int width = 640;
+    int height = 360;
+    double cubeSpeed = 1.2;
+    double backgroundSpeed = 36;
 
-    int cubeSpeed = 0;
-    int backgroundSpeed = 0;
-
-    std::string fileName;
-};
-
-struct SourceCreatedEvent
-{
-    std::uint64_t requestId;
-    std::uint64_t streamId;
-    std::string mountPoint;
-};
-
-struct SourceCreationFailedEvent
-{
-    std::uint64_t requestId;
-    std::string reason;
-};
-
-struct DeleteSourceCommand
-{
-    std::uint64_t streamId;
-};
-
-struct DeletedSourceEvent
-{
-    std::uint64_t streamId;
-};
-
-struct StartSourceCommand
-{
-    std::uint64_t streamId;
-};
-
-struct StartSourceEvent
-{
-    std::uint64_t streamId;
-};
-
-struct StopSourceCommand
-{
-    std::uint64_t streamId;
-};
-
-struct StopSourceEvent
-{
-    std::uint64_t streamId;
-};
-
-struct StatisticsUpdatedEvent
-{
-    std::vector<StreamStatisticsSnapshot> streams;
+    std::string resolution() const {
+        return std::to_string(width) + "x" + std::to_string(height);
+    }
 };

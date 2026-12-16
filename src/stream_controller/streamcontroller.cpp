@@ -1,106 +1,95 @@
 #include "streamcontroller.h"
+#include "syntheticvideogenerator.h"
 
-StreamController::StreamController(InfoBus *infobus) : m_infobus(infobus)
-{
-    m_infobus->subscribe<CreateSourceCommand>([this](const CreateSourceCommand& createCommand){createCommandFromWebServerHandler(createCommand);});
-    m_infobus->subscribe<DeleteSourceCommand>([this](const DeleteSourceCommand& deleteCommand){deleteCommandFromWebServerHandler(deleteCommand);});
-    m_infobus->subscribe<StartSourceCommand>([this](const StartSourceCommand& startCommand){startCommandFromWebServerHandler(startCommand);});
-    m_infobus->subscribe<StopSourceCommand>([this](const StopSourceCommand& stopCommand){stopCommandFromWebServerHandler(stopCommand);});
-
-    rtspServer = new RtspServer();
-    m_StatisticsCollector = new StatisticsCollector(m_observedStream, m_streamsMutex, m_infobus);
-    m_StatisticsCollector->start();
+StreamController::~StreamController() {
+    for (auto& pair : sources_) unmount(pair.second);
 }
 
-void StreamController::createCommandFromWebServerHandler(const CreateSourceCommand& createCommand)
-{
-    std::cerr << "КОМАНДА ОТ ВЕБ СЕРВЕРА ОБРАБОТАНА, mode = " << createCommand.mode << '\n';
-    
-    idCounter += 1;
-
-    StreamData data{};
-    data.config = createCommand;
-    data.mountPoint = "/stream-" + std::to_string(idCounter);
-    data.state = StreamState::Created;
-    data.streamId = idCounter;
-    data.streamStatistic = std::make_shared<StreamStatistics>();
-
-    {
-        std::lock_guard<std::mutex> lock(m_streamsMutex);
-        m_observedStream[idCounter] = data;
-    }
-
-    SourceCreatedEvent createdCard{};
-    createdCard.mountPoint = data.mountPoint;
-    createdCard.requestId = createCommand.requestId;
-    createdCard.streamId = idCounter;
-
-    rtspServer->addSource(data.mountPoint, data.config, data.streamStatistic);
-
-    m_infobus->post(createdCard);
-    return;
+StreamController::Source& StreamController::find(StreamId id) {
+    auto it = sources_.find(id);
+    if (it == sources_.end()) throw ControlError(404, "Unknown stream");
+    return it->second;
 }
 
-void StreamController::deleteCommandFromWebServerHandler(const DeleteSourceCommand& deleteCommand)
-{
-    if (m_observedStream.count(deleteCommand.streamId) > 0)
-    {
-        {
-            std::lock_guard<std::mutex> lock(m_streamsMutex);
-            m_observedStream.erase(deleteCommand.streamId);
-        }
-    }
-
-    DeletedSourceEvent deletedSource;
-    deletedSource.streamId = deleteCommand.streamId;
-
-    m_infobus->post(deletedSource);
+void StreamController::mount(Source& s) {
+    if (s.mounted) return;
+    transport_.mount(s.path, s.config, s.stats);
+    s.mounted = true;
 }
 
-void StreamController::startCommandFromWebServerHandler(const StartSourceCommand& startCommand)
-{
-    auto it = m_observedStream.find(startCommand.streamId);
-    if (it == m_observedStream.end())
-    {
-        //Вернуть ошибку
-        return;
-    }
-    if (!rtspServer->startSource(it->second.mountPoint))
-    {
-        //Вернуть ошибку
-        return;
-    }
-
-    {
-        std::lock_guard<std::mutex> lock(m_streamsMutex);
-        it->second.state = StreamState::Running;
-    }   
-
-    StartSourceEvent startedEvent{};
-    startedEvent.streamId = startCommand.streamId;
-    m_infobus->post(startedEvent);
+void StreamController::unmount(Source& s) {
+    if (!s.mounted) return;
+    transport_.unmount(s.path);
+    s.stats->clearFault();
+    s.mounted = false;
 }
 
-void StreamController::stopCommandFromWebServerHandler(const StopSourceCommand& stopCommand)
-{
-    auto it = m_observedStream.find(stopCommand.streamId);
-    if (it == m_observedStream.end())
-    {
-        //Вернуть ошибку
-        return;
-    }
-    if (!rtspServer->removeSource(it->second.mountPoint))
-    {
-        //Вернуть ошибку
-        return;
-    }
+StreamId StreamController::create(SourceConfig config, bool startNow) {
+    if ((config.width != 320 && config.width != 640 && config.width != 1280 && config.width != 1920)
+        || config.height != config.width * 9 / 16)
+        throw ControlError(400, "Use 320x180, 640x360, 1280x720 or 1920x1080");
+    if (!(config.cubeSpeed >= 0 && config.cubeSpeed <= 100 &&
+          config.backgroundSpeed >= 0 && config.backgroundSpeed <= 100))
+        throw ControlError(400, "Speeds must be between 0 and 100");
 
-    {
-        std::lock_guard<std::mutex> lock(m_streamsMutex);
-        it->second.state = StreamState::Stopped;
+    std::lock_guard lock(mutex_);
+    if (sources_.size() >= limit) throw ControlError(409, "Eight sources already exist");
+    const auto id = next_++;
+    Source source{config, "/stream-" + std::to_string(id)};
+    SyntheticVideoGenerator generator(config);
+    std::vector<std::uint8_t> frame;
+    generator.generateFrame(frame, 0);
+    source.stats->savePreview(config, frame);
+    auto& saved = sources_.emplace(id, std::move(source)).first->second;
+    try {
+        if (startNow) mount(saved);
+    } catch (...) {
+        sources_.erase(id);
+        throw;
     }
+    return id;
+}
 
-    StopSourceEvent stoppedEvent{};
-    stoppedEvent.streamId = stopCommand.streamId;
-    m_infobus->post(stoppedEvent);
+void StreamController::start(StreamId id) {
+    std::lock_guard lock(mutex_);
+    mount(find(id));
+}
+
+void StreamController::stop(StreamId id) {
+    std::lock_guard lock(mutex_);
+    unmount(find(id));
+}
+
+void StreamController::remove(StreamId id) {
+    std::lock_guard lock(mutex_);
+    unmount(find(id));
+    sources_.erase(id);
+}
+
+void StreamController::inject(StreamId id, int durationMs, int every) {
+    if (durationMs < 0 || durationMs > 30000 || every < 1 || every > 120)
+        throw ControlError(400, "durationMs must be 0..30000 and every 1..120");
+    std::lock_guard lock(mutex_);
+    auto& s = find(id);
+    if (!durationMs) return s.stats->clearFault();
+    if (!s.mounted || !s.stats->inject(durationMs, every, Clock::now()))
+        throw ControlError(409, "Connect a player and wait for the first frame");
+}
+
+std::string StreamController::preview(StreamId id) {
+    std::lock_guard lock(mutex_);
+    return find(id).stats->preview();
+}
+
+std::vector<SourceView> StreamController::snapshot() {
+    std::lock_guard lock(mutex_);
+    std::vector<SourceView> result;
+    result.reserve(sources_.size());
+    const auto address = "rtsp://127.0.0.1:" + std::to_string(port());
+    for (auto& [id, s] : sources_) {
+        const auto counts = s.stats->snapshot();
+        result.push_back({id, s.config, address + s.path, s.mounted,
+                          s.collector.sample(counts, s.config, Clock::now())});
+    }
+    return result;
 }

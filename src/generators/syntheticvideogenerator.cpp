@@ -1,111 +1,23 @@
 #include "syntheticvideogenerator.h"
 
-SyntheticVideoGenerator::SyntheticVideoGenerator(int width, int height, double cubeSpeed, double backgroundSpeed, std::weak_ptr<StreamStatistics> streamStatistics)
-    : m_width(width),
-      m_height(height),
-      m_cubeSpeed(cubeSpeed),
-      m_backgroundSpeed(backgroundSpeed)
+#include <cmath>
+#include <cstring>
+
+SyntheticVideoGenerator::SyntheticVideoGenerator(const SourceConfig& config)
+    : m_width(config.width),
+      m_height(config.height),
+      m_cubeSpeed(config.cubeSpeed),
+      m_backgroundSpeed(config.backgroundSpeed),
+      m_frameBackground(static_cast<std::size_t>(m_width) * m_height * 3)
 {
-    m_frameSize = static_cast<std::size_t>(m_width) * static_cast<std::size_t>(m_height) * 3;
-
-    m_frontFrame.resize(m_frameSize);
-    m_backFrame.resize(m_frameSize);
-    m_frameBackground.resize(m_frameSize);
-
     initializeBackground();
-
-    m_streamStatistics = streamStatistics;
-}
-
-
-void SyntheticVideoGenerator::start()
-{
-    if (m_running)
-    {
-        return;
-    }
-
-    m_running = true;
-
-    m_thread = std::thread(&SyntheticVideoGenerator::workerLoop, this);
-}
-
-void SyntheticVideoGenerator::stop()
-{
-    if (!m_running)
-    {
-        return;
-    }
-
-    m_running = false;
-
-    if (m_thread.joinable())
-    {
-        m_thread.join();
-    }
-}
-
-SyntheticVideoGenerator::~SyntheticVideoGenerator()
-{
-    stop();
-}
-
-void SyntheticVideoGenerator::workerLoop()
-{
-    auto statistics = m_streamStatistics.lock();
-    auto previousTime = std::chrono::steady_clock::now();
-
-    while (m_running)
-    {
-        const auto currentTime = std::chrono::steady_clock::now();
-        const double deltaTime = std::chrono::duration<double>(currentTime - previousTime).count();
-        previousTime = currentTime;
-
-        generateFrame(m_backFrame, deltaTime);
-        
-        {
-            std::lock_guard<std::mutex> lock(m_frameMutex);
-            
-            m_frontFrame.swap(m_backFrame);
-            m_hasFrame = true;
-        }
-        
-        if (statistics)
-        {
-            statistics->generatedFrames.fetch_add(1);
-            statistics->lastGeneratedAtUs.store(std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count());
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(33));
-    }
 }
 
 void SyntheticVideoGenerator::generateFrame(std::vector<std::uint8_t>& frame, double deltaTime)
 {
+    frame.resize(m_frameBackground.size());
     drawBackground(frame, deltaTime);
     drawCube(frame, deltaTime);
-}
-
-bool SyntheticVideoGenerator::takeLatestFrame(std::vector<std::uint8_t>& frame)
-{
-    if (frame.size() != m_frameSize)
-    {
-        frame.resize(m_frameSize);
-    }
-
-    std::lock_guard<std::mutex> lock(m_frameMutex);
-
-    if (!m_hasFrame)
-    {
-        return false;
-    }
-
-    frame.swap(m_frontFrame);
-
-    m_hasFrame = false;
-
-    return true;
 }
 
 void SyntheticVideoGenerator::setPixel(std::vector<uint8_t>& frame, int x, int y, uint8_t b, uint8_t g, uint8_t r)
@@ -124,14 +36,14 @@ void SyntheticVideoGenerator::setPixel(std::vector<uint8_t>& frame, int x, int y
 
 Point2D SyntheticVideoGenerator::project(const Point3D& point)
 {
-    const double focalLength = 500.0;
+    const double focalLength = m_height * 1.24;
 
     return {static_cast<int>(m_width / 2.0 + focalLength * point.x / point.z), static_cast<int>(m_height / 2.0 - focalLength * point.y / point.z)};
 }
 
 void SyntheticVideoGenerator::initializeBackground(double initialOffset)
 {
-    const int squareSize = 80;
+    const int squareSize = m_height / 10;
     const int period = squareSize * 2;
     m_backgroundOffset += m_backgroundSpeed * initialOffset;
 
@@ -152,10 +64,10 @@ void SyntheticVideoGenerator::initializeBackground(double initialOffset)
             const int squareX = patternX / squareSize;
             const int squareY = patternY / squareSize;
 
-            const bool isWhite = (squareX + squareY) % 2 == 0;
-            const std::uint8_t value = isWhite ? 255 : 0;
+            const bool light = (squareX + squareY) % 2 == 0;
+            const int tone = light ? 12 : 0;
 
-            setPixel(m_frameBackground, x, y, value, value, value);
+            setPixel(m_frameBackground, x, y, 55 + tone, 34 + tone, 19 + tone);
         }
     }
 }
@@ -175,7 +87,8 @@ Point3D SyntheticVideoGenerator::rotatePoint(const Point3D& point, double angle)
 
 void SyntheticVideoGenerator::drawBackground(std::vector<std::uint8_t>& frame, double deltaTime)
 {
-    m_backgroundOffset += m_backgroundSpeed * deltaTime;
+    m_backgroundOffset = std::fmod(m_backgroundOffset + m_backgroundSpeed * deltaTime,
+                                   m_width * static_cast<double>(m_height));
 
     const int offsetX = static_cast<int>(m_backgroundOffset) % m_width;
 
@@ -189,7 +102,7 @@ void SyntheticVideoGenerator::drawBackground(std::vector<std::uint8_t>& frame, d
 
     const std::size_t firstPartSize = rowSize - offsetBytes;
 
-    // Какая строка исходника должна попасть в y = 0
+    // Wrap both axes by copying at most two contiguous spans per row.
     int sourceY = offsetY == 0 ? 0 : m_height - offsetY;
 
     for (int y = 0; y < m_height; ++y)
@@ -204,16 +117,7 @@ void SyntheticVideoGenerator::drawBackground(std::vector<std::uint8_t>& frame, d
         }
         else
         {
-            // ABC | DE
-            //
-            // сначала:
-            // ___ABC
-
             std::memcpy(destinationRow + offsetBytes, sourceRow, firstPartSize);
-
-            // потом:
-            // DE_ABC
-
             std::memcpy(destinationRow, sourceRow + firstPartSize, offsetBytes);
         }
 
@@ -243,7 +147,10 @@ void SyntheticVideoGenerator::drawLine(std::vector<std::uint8_t>& frame,
 
     while (true)
     {
-        setPixel(frame, x, y, 0, 0, 255);
+        const int radius = 1 + m_height / 360;
+        for (int row = -radius; row <= radius; ++row)
+            for (int col = -radius; col <= radius; ++col)
+                setPixel(frame, x + col, y + row, 194, 242, 82);
 
         if (x == end.x && y == end.y)
             break;

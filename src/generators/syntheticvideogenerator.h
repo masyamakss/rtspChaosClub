@@ -2,23 +2,10 @@
 
 #include <cstdint>
 #include <vector>
-#include <thread>
-#include <mutex>
-#include <atomic>
-#include <cmath>
-#include <cstring>
-#include <chrono>
-#include <iostream>
-#include <fstream>
 
-#include "stream_statistics.h"
+#include "sourcecommands.h"
 
-struct Point3D
-{
-    double x;
-    double y;
-    double z;
-};
+struct Point3D { double x, y, z; };
 
 struct Point2D
 {
@@ -29,13 +16,9 @@ struct Point2D
 class SyntheticVideoGenerator
 {
 public:
-    SyntheticVideoGenerator(int width, int height, double cubeSpeed, double backgroundSpeed, std::weak_ptr<StreamStatistics> streamStatistics);
-
-    ~SyntheticVideoGenerator();
-
-    void start();
-    void stop();
-    bool takeLatestFrame(std::vector<std::uint8_t>& frame);
+    explicit SyntheticVideoGenerator(const SourceConfig& config);
+    // BGR, tightly packed. The caller owns the buffer and the clock.
+    void generateFrame(std::vector<std::uint8_t>& frame, double deltaTime);
 
 private:
     int m_width;
@@ -47,16 +30,8 @@ private:
     double m_cubeAngle = 0.0;
     double m_backgroundOffset = 0.0;
 
-    std::vector<std::uint8_t> m_frontFrame;
-    std::vector<std::uint8_t> m_backFrame;
-    std::size_t m_frameSize;
+    std::vector<std::uint8_t> m_frameBackground;
 
-    std::mutex m_frameMutex;
-
-    std::thread m_thread;
-    std::atomic_bool m_running{false};
-
-    void generateFrame(std::vector<std::uint8_t>& frame, double deltaTime);
     void setPixel(std::vector<uint8_t>& frame, int x, int y, uint8_t b, uint8_t g, uint8_t r);
     void initializeBackground(double initialOffset = 0);
     void drawBackground(std::vector<std::uint8_t>& frame, double deltaTime);
@@ -71,20 +46,10 @@ private:
         { 1.0, -1.0, -1.0},
         { 1.0,  1.0, -1.0},
         {-1.0,  1.0, -1.0},
-        
+
         {-1.0, -1.0,  1.0},
         { 1.0, -1.0,  1.0},
         { 1.0,  1.0,  1.0},
         {-1.0,  1.0,  1.0}
     };
-    const int squareSize = 100;
-    double m_backgroundOffsetX = 0.0;
-    double m_backgroundOffsetY = 0.0;
-    std::vector<uint8_t> m_frameBackground;
-    
-    void workerLoop();
-
-    bool m_hasFrame = false;
-
-    std::weak_ptr<StreamStatistics> m_streamStatistics;
 };

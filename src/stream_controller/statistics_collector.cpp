@@ -1,132 +1,109 @@
 #include "statistics_collector.h"
 
-StatisticsCollector::StatisticsCollector(const std::unordered_map<uint64_t, StreamData>& streams, std::mutex& mutex, InfoBus* infobus)    
-    : m_streams(streams),
-      m_streamsMutex(mutex),
-      m_infobus(infobus)
-{}
+#include <algorithm>
+#include <cstring>
 
-StatisticsCollector::~StatisticsCollector()
-{
-    stop();
+using namespace std::chrono;
+
+void StreamStatistics::connected() {
+    std::lock_guard lock(mutex_);
+    ++counts_.producers;
 }
 
-void StatisticsCollector::start()
-{
-    if (m_thread.joinable())
-    {
-        return;
-    }
-    {
-        std::lock_guard<std::mutex> lock(m_waitMutex);
-        m_running = true;
-    }
-    m_thread = std::thread(&StatisticsCollector::workerLoop, this);
+void StreamStatistics::disconnected() {
+    std::lock_guard lock(mutex_);
+    if (--counts_.producers == 0) counts_.dropEvery = 0;
 }
 
-void StatisticsCollector::stop()
-{
-    {
-        std::lock_guard<std::mutex> lock(m_waitMutex);
-        m_running = false;
-    }
-    m_cv.notify_one();
-    if (m_thread.joinable())
-    {
-        m_thread.join();
-    }
-    
+bool StreamStatistics::inject(int durationMs, unsigned every, Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    if (!counts_.producers || counts_.lastPush == Clock::time_point{}) return false;
+    counts_.deadline = now + milliseconds(durationMs);
+    counts_.dropEvery = every;
+    phase_ = 0;
+    return true;
 }
 
-void StatisticsCollector::workerLoop()
-{
+void StreamStatistics::clearFault() {
+    std::lock_guard lock(mutex_);
+    counts_.dropEvery = 0;
+}
 
-    std::unique_lock<std::mutex> lock = std::unique_lock<std::mutex>(m_waitMutex);
-    std::unique_lock<std::mutex> mapLock(m_streamsMutex, std::defer_lock);
-    auto sampleTime = std::chrono::steady_clock::now();
-    while (m_running)
-    {
-        m_cv.wait_for(lock, std::chrono::seconds(1), [this] { return !m_running.load(); });
+bool StreamStatistics::shouldSkip(Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    ++counts_.generated;
+    if (now >= counts_.deadline) counts_.dropEvery = 0;
+    if (!counts_.dropEvery || ++phase_ < counts_.dropEvery) return false;
+    phase_ = 0;
+    ++counts_.skipped;
+    return true;
+}
 
-        if (!m_running)
-            break;
-
-        lock.unlock();
-
-        {
-            m_copiedStreams.clear();
-
-            mapLock.lock();
-            
-            sampleTime = std::chrono::steady_clock::now();
-
-            for (const auto& it : m_streams)
-            {
-                m_copiedStreams.emplace_back(it.first, it.second.streamStatistic);
-            }
-
-            mapLock.unlock();
-        }
-
-        std::vector<StreamStatisticsSnapshot> snapShotVector;
-        for (const auto& it : m_copiedStreams)
-        {
-            StreamStatisticsSnapshot snapShot{};
-            snapShot.streamId = it.first;
-            snapShot.lastGeneratedAtUs = it.second->lastGeneratedAtUs.load();
-            snapShot.lastPushedAtUs = it.second->lastPushedAtUs.load();
-            snapShot.pushedBytes = it.second->pushedBytes.load();
-            snapShot.pushedFrames = it.second->pushedFrames.load();
-            snapShot.generatedFrames = it.second->generatedFrames.load();
-
-            if (!m_history.empty())
-            {
-                calculateMetrics(snapShot, sampleTime);
-            }
-
-            snapShotVector.emplace_back(snapShot);
-        }
-
-        TimedStatisticsSample timedStatisticsSample;
-        timedStatisticsSample.streams = snapShotVector;
-        timedStatisticsSample.timestamp = sampleTime;
-
-        m_history.push_back(timedStatisticsSample);
-        if (m_history.size() > 10)
-        {
-            m_history.pop_front();
-        }
-
-        StatisticsUpdatedEvent event{};
-        event.streams.swap(snapShotVector);
-
-        m_infobus->post(event);
-
-        lock.lock();
+void StreamStatistics::record(bool accepted, Clock::time_point now) {
+    std::lock_guard lock(mutex_);
+    if (accepted) {
+        ++counts_.pushed;
+        counts_.lastPush = now;
+    } else {
+        ++counts_.failed;
     }
 }
 
-void StatisticsCollector::calculateMetrics(StreamStatisticsSnapshot& current, std::chrono::steady_clock::time_point currentTime)
-{
-    if (m_history.empty())
-    {
-        return;
-    }
+Counters StreamStatistics::snapshot() const {
+    std::lock_guard lock(mutex_);
+    return counts_;
+}
 
-    for (const auto& stream : m_history.back().streams)
-    {
-        if (current.streamId == stream.streamId)
-        {
-            const double elapsedSeconds = std::chrono::duration<double>(currentTime - m_history.back().timestamp).count();
-            if (elapsedSeconds <= 0.0 || current.generatedFrames < stream.generatedFrames)
-            {
-                break;
-            }
-
-            current.generatedFps = static_cast<double>(current.generatedFrames - stream.generatedFrames) / elapsedSeconds;
-            current.pushedFps = static_cast<double>(current.pushedFrames - stream.pushedFrames) / elapsedSeconds;
-            current.pushedMiBps = static_cast<double>(current.pushedBytes - stream.pushedBytes) / elapsedSeconds / (1024.0 * 1024.0);
-            break;
+void StreamStatistics::savePreview(const SourceConfig& config, const std::vector<std::uint8_t>& frame) {
+    // 24-bit top-down BMP. BGR matches appsrc and 320*3 is already DWORD aligned.
+    constexpr int width = 320, height = 180, bytes = width * height * 3;
+    std::string bmp(54 + bytes, '\0');
+    auto field = [&](int pos, std::uint32_t value) {
+        for (int i = 0; i < 4; ++i) bmp[pos + i] = static_cast<char>(value >> (8 * i));
+    };
+    bmp[0] = 'B';
+    bmp[1] = 'M';
+    field(2, bmp.size());
+    field(10, 54);
+    field(14, 40);
+    field(18, width);
+    field(22, -height);
+    field(26, 1 | (24 << 16));
+    field(34, bytes);
+    for (int y = 0; y < height; ++y) {
+        const int row = (y * config.height / height) * config.width;
+        for (int x = 0; x < width; ++x) {
+            const int src = row + x * config.width / width;
+            std::memcpy(&bmp[54 + 3 * (y * width + x)], frame.data() + 3 * src, 3);
         }
     }
+    std::lock_guard lock(mutex_);
+    bitmap_.swap(bmp);
+}
+
+std::string StreamStatistics::preview() const {
+    std::lock_guard lock(mutex_);
+    return bitmap_;
+}
+
+Metrics StatisticsCollector::sample(const Counters& c, const SourceConfig& config, Clock::time_point now) {
+    Metrics result;
+    static_cast<Counters&>(result) = c;
+    const auto dt = duration<double>(now - sampled_).count();
+    if (dt >= 0.4 || !c.producers) {
+        generatedFps_ = dt > 0 && c.producers ? (c.generated - previous_.generated) / dt : 0;
+        pushedFps_ = dt > 0 && c.producers ? (c.pushed - previous_.pushed) / dt : 0;
+        previous_ = c;
+        sampled_ = now;
+    }
+    result.generatedFps = generatedFps_;
+    result.pushedFps = pushedFps_;
+    result.rawMiBps = pushedFps_ * config.width * config.height * 3 / (1024 * 1024);
+    if (c.dropEvery && c.deadline > now)
+        result.remainingMs = std::max<int>(1, duration_cast<milliseconds>(c.deadline - now).count());
+    else
+        result.dropEvery = 0;
+    if (c.lastPush != Clock::time_point{})
+        result.lastPushMs = duration_cast<milliseconds>(now - c.lastPush).count();
+    return result;
 }
