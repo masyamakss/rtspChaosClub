@@ -1,5 +1,6 @@
 """Black-box test. All ports are ephemeral, all media stays on loopback."""
 import json
+import os
 import selectors
 import subprocess as sp
 import sys
@@ -65,6 +66,12 @@ def decoded(pipe):
     raise AssertionError("No decoded 320x180 frame")
 
 
+def disconnected(player):
+    # Read any final frames and require EOF without signalling the decoder.
+    player.communicate(timeout=5)
+    assert player.returncode is not None
+
+
 def cannot_open(url):
     result = sp.run(decoder(url, 1), capture_output=True, timeout=6)
     assert result.returncode and b"404" in result.stderr, result.stderr
@@ -72,6 +79,10 @@ def cannot_open(url):
 
 def stop(process):
     if process.poll() is None:
+        if process.args[0] == "ffmpeg":
+            process.kill()  # cleanup only if a preceding assertion failed
+            process.wait()
+            return
         process.terminate()
         try:
             process.wait(6)
@@ -138,6 +149,8 @@ def test():
         assert metrics()["pushed"] > baseline["pushed"]
         action("fault", durationMs=0)
         action("stop")
+        for player in players:
+            disconnected(player)
         action("stop")
         cannot_open(url)
         action("start")
@@ -145,6 +158,7 @@ def test():
         stack.callback(stop, again)
         decoded(again.stdout)
         action("delete")
+        disconnected(again)
         cannot_open(url)
         action("start", 404)
         assert request("/api/sources")["streams"] == []
@@ -153,7 +167,7 @@ def test():
 
 if __name__ == "__main__":
     server = sp.Popen([sys.argv[1], "--headless", "--http-port", "0", "--rtsp-port", "0"],
-                      stdout=sp.PIPE, text=True)
+                      stdout=sp.PIPE, text=True, env={**os.environ, "G_DEBUG": "fatal-criticals"})
     try:
         line = server.stdout.readline().strip()
         assert line.startswith("Dashboard http://127.0.0.1:"), line

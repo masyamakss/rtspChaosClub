@@ -40,6 +40,29 @@ gboolean cleanSessions(gpointer data) {
     return G_SOURCE_CONTINUE;
 }
 
+// A TCP reader can otherwise wait indefinitely for the next interleaved RTP
+// packet after its pipeline disappears. Inspect referenced snapshots outside
+// the server's client-list lock, since close() itself removes a client.
+void disconnectReaders(GstRTSPServer* server, const std::string& path) {
+    auto* clients = gst_rtsp_server_client_filter(server, nullptr, nullptr);
+    for (auto* node = clients; node; node = node->next) {
+        auto* client = GST_RTSP_CLIENT(node->data);
+        auto* sessions = gst_rtsp_client_session_filter(client, nullptr, nullptr);
+        bool usesPath = false;
+        for (auto* it = sessions; it; it = it->next) {
+            gint matched = 0;
+            auto* media = gst_rtsp_session_dup_media(GST_RTSP_SESSION(it->data), path.c_str(), &matched);
+            if (media) {
+                usesPath |= matched == static_cast<int>(path.size());
+                g_object_unref(media);
+            }
+        }
+        g_list_free_full(sessions, g_object_unref);
+        if (usesPath) gst_rtsp_client_close(client);
+    }
+    g_list_free_full(clients, g_object_unref);
+}
+
 void checkPlugins() {
     gst_init(nullptr, nullptr);
     for (auto* name : {"appsrc", "videoconvert", "x264enc", "rtph264pay"}) {
@@ -149,13 +172,14 @@ void RtspServer::unmount(const std::string& path) {
     if (it == active_.end()) return;
     auto state = it->second;
     gst_rtsp_mount_points_remove_factory(mounts_, path.c_str());
-    active_.erase(it);
     std::vector<std::weak_ptr<Session>> sessions;
     {
         std::lock_guard lock(state->mutex);
         state->closed = true;
         sessions.swap(state->sessions);
     }
+    disconnectReaders(server_, path);
+    active_.erase(it);
     // unprepare() may synchronously emit "unprepared". Hold no mount lock here.
     for (auto& weak : sessions)
         if (auto session = weak.lock()) session->close();

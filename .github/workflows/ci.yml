@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Install build and playback dependencies
@@ -22,7 +22,7 @@ jobs:
             gstreamer1.0-plugins-base ffmpeg libwebkit2gtk-4.1-dev
       - name: Build
         run: |
-          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHAOS_DESKTOP=ON
           cmake --build build --parallel 2
       - name: Test
         run: ctest --test-dir build --output-on-failure --timeout 90
