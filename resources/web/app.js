@@ -1,777 +1,222 @@
-const sourceModeToggle = document.getElementById("sourceModeToggle");
-const syntheticSettings = document.getElementById("syntheticSettings");
-const fileSettings = document.getElementById("fileSettings");
-const startButton = document.getElementById("startButton");
-const statusText = document.getElementById("statusText");
-const addSourceCard = document.getElementById("addSourceCard");
-const sourceCreationPanel = document.getElementById("sourceCreationPanel");
-const sourcesContainer = document.getElementById("sourcesContainer");
+'use strict';
 
-const cubeSpeedInput = document.getElementById("cubeSpeedInput");
-const backgroundSpeedInput = document.getElementById("backgroundSpeedInput");
-const resolutionSelect = document.getElementById("resolutionSelect");
-const videoFileInput = document.getElementById("videoFileInput");
+const $ = (selector, root = document) => root.querySelector(selector);
+const monitor = location.pathname === '/monitor';
+const cards = new Map();
+const labels = { live: 'Live', ready: 'Ready', stopped: 'Stopped', fault: 'Fault active' };
+const link = $('#link');
+const dialog = $('#dialog');
+const form = $('#create');
+let online = false;
+let noticeTimer;
 
-if (
-    !(sourceModeToggle instanceof HTMLInputElement) ||
-    !(syntheticSettings instanceof HTMLElement) ||
-    !(fileSettings instanceof HTMLElement) ||
-    !(startButton instanceof HTMLButtonElement) ||
-    !(statusText instanceof HTMLElement) ||
-    !(addSourceCard instanceof HTMLButtonElement) ||
-    !(sourceCreationPanel instanceof HTMLElement) ||
-    !(sourcesContainer instanceof HTMLElement) ||
-    !(cubeSpeedInput instanceof HTMLInputElement) ||
-    !(backgroundSpeedInput instanceof HTMLInputElement) ||
-    !(resolutionSelect instanceof HTMLSelectElement) ||
-    !(videoFileInput instanceof HTMLInputElement)
-) 
-{
-    document.body.textContent = "JS error: page structure is broken";
-    throw new Error("Page structure is broken");
+if (monitor) {
+  document.body.classList.add('readonly');
+  $('#heading').textContent = 'Stream monitor';
+  $('#mode').textContent = 'Open controls ↗';
+  $('#mode').href = '/';
 }
 
-const defaultStartButtonText = startButton.textContent;
-
-/*
- * Позже здесь будем хранить таймеры до тех пор,
- * пока StreamController не подтвердит создание.
- */
-const creationTimeouts = new Map();
-const startTimeouts = new Map();
-let nextRequestId = 1;
-
-function updateSourceModeView() {
-    const fileModeEnabled = sourceModeToggle.checked;
-
-    syntheticSettings.classList.toggle("hidden", fileModeEnabled);
-    fileSettings.classList.toggle("hidden", !fileModeEnabled);
+function notify(text) {
+  clearTimeout(noticeTimer);
+  const el = $('#notice');
+  el.textContent = text;
+  el.hidden = false;
+  noticeTimer = setTimeout(() => { el.hidden = true; }, 3500);
 }
 
-function openSourceCreationPanel() {
-    addSourceCard.classList.add("hidden");
-    sourceCreationPanel.classList.remove("hidden");
-
-    statusText.textContent = "Status: configure source";
+async function post(path, body) {
+  const response = await fetch('/api/' + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || 'Request failed');
+  return result;
 }
 
-function closeSourceCreationPanel() {
-    sourceCreationPanel.classList.add("hidden");
-    addSourceCard.classList.remove("hidden");
-}
-
-function setCreationLoading(isLoading) {
-    startButton.disabled = isLoading;
-    startButton.classList.toggle("is-loading", isLoading);
-
-    if (isLoading) 
-    {
-        startButton.textContent = "Создание...";
-    } 
-    else 
-    {
-        startButton.textContent = defaultStartButtonText;
-    }
-}
-
-function collectStartSettings() {
-    if (sourceModeToggle.checked) 
-    {
-        const selectedFile = videoFileInput.files[0];
-
-        if (!selectedFile) {
-            return {
-                ok: false,
-                error: "Choose video file first"
-            };
-        }
-
-        return {
-            ok: true,
-            settings: {
-                mode: "fileMode",
-                fileName: selectedFile.name
-            }
-        };
-    }
-
-    return {
-        ok: true,
-        settings: {
-            mode: "synthMode",
-            resolution: resolutionSelect.value,
-            cubeSpeed: Number(cubeSpeedInput.value),
-            backgroundSpeed: Number(backgroundSpeedInput.value)
-        }
-    };
-}
-
-function createSourceInfoRow(labelText, valueText) 
-{
-    const row = document.createElement("div");
-    row.className = "source-card-row";
-
-    const label = document.createElement("span");
-    label.className = "source-card-label";
-    label.textContent = labelText;
-
-    const value = document.createElement("span");
-    value.className = "source-card-value";
-    value.textContent = valueText;
-
-    row.append(label, value);
-
-    return row;
-}
-
-function setSourceCardState(card, state) 
-{
-    card.dataset.state = state;
-
-    const stateElement = card.querySelector(".source-state");
-
-    if (!(stateElement instanceof HTMLElement)) 
-    {
-        console.error("Source card state element was not found");
-        return;
-    }
-
-    stateElement.textContent = state;
-
-    card.classList.remove("source-card-creating", "source-card-created",
-        "source-card-error", "source-card-running", "source-card-stopped", "source-card-starting");
-
-    card.classList.add("source-card-" + state.toLowerCase());
-}
-
-function createSourceCard(requestId, settings) 
-{
-    const card = document.createElement("article");
-
-    card.className = "source-card source-card-creating";
-    card.dataset.requestId = String(requestId);
-    card.dataset.state = "CREATING";
-
-    const header = document.createElement("div");
-    header.className = "source-card-header";
-
-    const title = document.createElement("h3");
-    title.className = "source-card-title";
-    title.textContent = "Источник #" + requestId;
-
-    const state = document.createElement("span");
-    state.className = "source-state";
-    state.textContent = "CREATING";
-
-    header.append(title, state);
-
-    const body = document.createElement("div");
-    body.className = "source-card-body";
-
-    body.append(
-        createSourceInfoRow(
-            "Тип",
-            settings.mode === "synthMode"
-                ? "Generated video"
-                : "File video"
-        )
-    );
-
-    if (settings.mode === "synthMode") 
-    {
-        body.append(
-            createSourceInfoRow("Разрешение", settings.resolution),
-            createSourceInfoRow("Скорость куба", String(settings.cubeSpeed)),
-            createSourceInfoRow("Скорость фона", String(settings.backgroundSpeed))
-        );
-    } 
-    else 
-    {
-        body.append(
-            createSourceInfoRow("Файл", settings.fileName)
-        );
-    }
-
-    const footer = document.createElement("div");
-    footer.className = "source-card-footer";
-    footer.textContent = "Ожидание ответа от StreamController";
-
-    const actions = document.createElement("div");
-    actions.className = "source-card-actions";
-
-
-    const runOrStopButton = document.createElement("button");
-    runOrStopButton.className = "source-start-button";
-    runOrStopButton.textContent = "Запустить";
-    runOrStopButton.disabled = true;
-
-    runOrStopButton.addEventListener("click", async () =>
-    {
-        const streamId = Number(card.dataset.streamId);
-
-        if (!Number.isInteger(streamId))
-        {
-            console.error("Card has no valid streamId");
-            return;
-        }
-
-        const currentState = card.dataset.state;
-
-
-        // =========================
-        // START
-        // =========================
-
-        if (currentState === "CREATED" ||
-            currentState === "STOPPED")
-        {
-            runOrStopButton.disabled = true;
-            deleteSourceButton.disabled = true;
-
-            setSourceCardState(card, "STARTING");
-
-            runOrStopButton.textContent = "Запуск...";
-            footer.textContent = "Запуск потока";
-
-            const timeoutId = window.setTimeout(() =>
-            {
-                if (card.dataset.state !== "STARTING")
-                {
-                    return;
-                }
-
-                footer.textContent = "StreamController не подтвердил запуск за 15 секунд";
-
-                statusText.textContent = "Status: source #" + streamId + " start timed out";
-
-                runOrStopButton.textContent = "Запустить";
-                runOrStopButton.disabled = false;
-                deleteSourceButton.disabled = false;
-
-                startTimeouts.delete(streamId);
-
-            }, 15000);
-
-            startTimeouts.set(streamId, timeoutId);
-
-            try
-            {
-                const response = await fetch(
-                    "/api/source/start",
-                    {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify({ streamId })
-                    }
-                );
-
-                if (!response.ok)
-                {
-                    throw new Error("Start request failed");
-                }
-            }
-            catch (error)
-            {
-                const timeoutId = startTimeouts.get(streamId);
-
-                if (timeoutId !== undefined)
-                {
-                    clearTimeout(timeoutId);
-                    startTimeouts.delete(streamId);
-                }
-
-                setSourceCardState(card, currentState);
-
-                runOrStopButton.textContent = "Запустить";
-                runOrStopButton.disabled = false;
-                deleteSourceButton.disabled = false;
-
-                footer.textContent = "Не удалось отправить команду запуска";
-
-                console.error(error);
-            }
-
-            return;
-        }
-
-
-        // =========================
-        // STOP
-        // =========================
-
-        if (currentState === "RUNNING")
-        {
-            runOrStopButton.disabled = true;
-            deleteSourceButton.disabled = true;
-
-            setSourceCardState(card, "STOPPING");
-
-            runOrStopButton.textContent = "Остановка...";
-            footer.textContent = "Остановка потока";
-
-            try
-            {
-                const response = await fetch(
-                    "/api/source/stop",
-                    {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify({ streamId })
-                    }
-                );
-
-                if (!response.ok)
-                {
-                    throw new Error("Stop request failed");
-                }
-            }
-            catch (error)
-            {
-                setSourceCardState(card, "RUNNING");
-
-                runOrStopButton.textContent = "Остановить";
-                runOrStopButton.disabled = false;
-                deleteSourceButton.disabled = false;
-
-                footer.textContent = "Не удалось отправить команду остановки";
-
-                console.error(error);
-            }
-
-            return;
-        }
+$('#new').onclick = () => {
+  $('#form-error').textContent = '';
+  dialog.showModal();
+};
+$('#cancel').onclick = () => dialog.close();
+$('#demo').onclick = async function () {
+  this.disabled = true;
+  try { await post('sources', { start: true }); }
+  catch (error) { notify(error.message); }
+  finally { this.disabled = false; }
+};
+form.onsubmit = async event => {
+  event.preventDefault();
+  const data = new FormData(form);
+  const button = $('button[type=submit]', form);
+  button.disabled = true;
+  try {
+    await post('sources', {
+      resolution: data.get('resolution'), cubeSpeed: Number(data.get('cubeSpeed')),
+      backgroundSpeed: Number(data.get('backgroundSpeed')), start: data.has('start')
     });
+    dialog.close();
+  } catch (error) { $('#form-error').textContent = error.message; }
+  finally { button.disabled = false; }
+};
 
-
-    const deleteSourceButton = document.createElement("button");
-    deleteSourceButton.className = "source-delete-button";
-    deleteSourceButton.textContent = "Удалить";
-    deleteSourceButton.disabled = true;
-
-    deleteSourceButton.addEventListener("click", async () =>
-    {
-        const streamId = Number(card.dataset.streamId);
-
-        if (!Number.isInteger(streamId)) 
-        {
-            console.error("Card has no valid streamId");
-            return;
-        }
-
-        deleteSourceButton.disabled = true;
-        runOrStopButton.disabled = true;
-
-        footer.textContent = "Удаление элемента";
-
-        try
-        {
-            const response = await fetch(
-                "/api/source/delete",
-                {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({ streamId })
-                }
-            );
-
-            if (!response.ok)
-            {
-                throw new Error("Delete request failed");
-            }
-        }
-        catch (error)
-        {
-            deleteSourceButton.disabled = false;
-            runOrStopButton.disabled = false;
-
-            footer.textContent =
-                "Не удалось отправить команду удаления";
-
-            console.error(error);
-        }
-    });
-
-
-    actions.append(
-        runOrStopButton,
-        deleteSourceButton
-    );
-
-    card.append(
-        header,
-        body,
-        footer,
-        actions
-    );
-
-    sourcesContainer.insertBefore(
-        card,
-        addSourceCard
-    );
-
-
-    const timeoutId = window.setTimeout(() => 
-    {
-        if (card.dataset.state !== "CREATING") 
-        {
-            return;
-        }
-
-        setSourceCardState(card, "ERROR");
-
-        footer.textContent =
-            "StreamController не подтвердил создание за 15 секунд";
-
-        statusText.textContent =
-            "Status: source request #" +
-            requestId +
-            " creation timed out";
-
-        creationTimeouts.delete(requestId);
-    }, 15000);
-
-    creationTimeouts.set(
-        requestId,
-        timeoutId
-    );
-
-    return card;
+function draw(canvas, samples, now) {
+  const scale = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  if (w < 80 || h < 60) return;
+  canvas.width = Math.round(w * scale);
+  canvas.height = Math.round(h * scale);
+  const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
+  const x = t => w - 12 - (now - t) * (w - 43) / 30000;
+  const y = fps => h - 24 - (h - 32) * Math.min(fps, 35) / 35;
+  ctx.font = '11px system-ui, sans-serif';
+  ctx.fillStyle = '#9cacc1';
+  ctx.strokeStyle = '#2c3a4e';
+  for (const tick of [0, 10, 20, 30]) {
+    const row = Math.round(y(tick)) + 0.5;
+    ctx.fillText(tick, 1, row + 4);
+    ctx.beginPath();
+    ctx.moveTo(31, row);
+    ctx.lineTo(w - 12, row);
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillText(tick ? '−' + tick + 's' : 'now', x(now - tick * 1000), h - 4);
+    ctx.textAlign = 'left';
+  }
+  ctx.beginPath();
+  ctx.rect(30, 0, w - 40, h - 21);
+  ctx.clip();
+  const gradient = ctx.createLinearGradient(0, 0, 0, h);
+  gradient.addColorStop(0, 'rgba(88,239,195,.21)');
+  gradient.addColorStop(1, 'rgba(88,239,195,.01)');
+  for (const [field, color, dashed] of [['out', '#58efc3', false], ['in', '#92acff', true]]) {
+    ctx.beginPath();
+    ctx.setLineDash(dashed ? [5, 5] : []);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = dashed ? 1.6 : 2.3;
+    let last;
+    for (const point of samples) {
+      if (!last || point.time - last.time > 1600) ctx.moveTo(x(point.time), y(point[field]));
+      else ctx.lineTo(x(point.time), y(point[field]));
+      last = point;
+    }
+    ctx.stroke();
+    if (last && !dashed) {
+      ctx.lineTo(x(last.time), y(0));
+      ctx.lineTo(x(samples[0].time), y(0));
+      ctx.fillStyle = gradient;
+      ctx.fill();
+    }
+  }
 }
 
-async function compileSettingsAndSendToStart() 
-{
-    const result = collectStartSettings();
-
-    if (!result.ok) 
-    {
-        statusText.textContent = "Status: " + result.error;
-        return;
-    }
-
-    const settings = result.settings;
-    const requestId = nextRequestId++;
-
-    /*
-     * Карточка появляется до отправки команды.
-     * Поэтому SSE уже сможет найти её по requestId,
-     * даже если StreamController ответит очень быстро.
-     */
-    const card = createSourceCard(requestId, settings);
-
-    closeSourceCreationPanel();
-    setCreationLoading(true);
-
-    statusText.textContent = "Status: sending request #" + requestId;
-
-    const markRequestFailed = message => {
-        /*
-         * SSE мог уже успешно перевести карточку в CREATED.
-         * В таком случае поздняя HTTP-ошибка не должна
-         * перезаписать её состояние.
-         */
-        if (card.dataset.state !== "CREATING") 
-        {
-            return;
-        }
-
-        const timeoutId = creationTimeouts.get(requestId);
-
-        if (timeoutId !== undefined) 
-        {
-            clearTimeout(timeoutId);
-            creationTimeouts.delete(requestId);
-        }
-
-        setSourceCardState(card, "ERROR");
-
-        const footer = card.querySelector(".source-card-footer");
-
-        if (footer instanceof HTMLElement) 
-        {
-            footer.textContent = message;
-        }
-    };
-
-    try 
-    {
-        const response = await fetch("/api/test", {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json"
-            },
-            body: JSON.stringify({
-                requestId: requestId,
-                ...settings
-            })
-        });
-
-        const responseText = await response.text();
-
-        if (!response.ok) 
-        {
-            markRequestFailed("Server error " + response.status + ": " + responseText);
-
-            statusText.textContent = "Status: server error " + response.status + ": " + responseText;
-
-            return;
-        }
-
-        let responseData;
-
-        try 
-        {
-            responseData = JSON.parse(responseText);
-        } 
-        catch (error) 
-        {
-            markRequestFailed("Server returned invalid JSON");
-
-            statusText.textContent = "Status: server returned invalid JSON";
-
-            console.error("Invalid server response:", responseText);
-
-            return;
-        }
-
-        if (responseData.accepted !== true) 
-        {
-            markRequestFailed("Server rejected the request");
-
-            statusText.textContent = "Status: incorrect response from server";
-
-            console.error("Incorrect response:", responseData);
-
-            return;
-        }
-
-        const runOrStopButton = card.querySelector(".source-start-button");
-
-        const deleteSourceButton = card.querySelector(".source-delete-button");
-
-        if (runOrStopButton instanceof HTMLButtonElement) 
-        {
-            runOrStopButton.disabled = false;
-        }
-
-        if (deleteSourceButton instanceof HTMLButtonElement) 
-        {
-            deleteSourceButton.disabled = false;
-        }
-
-        /*
-         * Карточка здесь уже существует.
-         * Она могла даже успеть перейти в CREATED через SSE.
-         */
-        if (card.dataset.state === "CREATING") 
-        {
-            statusText.textContent = "Status: request #" + requestId + " accepted";
-        }
-    } 
-    catch (error) 
-    {
-        markRequestFailed("Failed to send creation request");
-
-        statusText.textContent = "Status: request failed";
-
-        console.error("Failed to create source:", error);
-    } 
-    finally 
-    {
-        setCreationLoading(false);
-    }
+async function command(card, action) {
+  const { streamId, mounted, url, remainingMs } = card.source;
+  if (action === 'url' || action === 'ffplay') {
+    const text = action === 'url' ? url : 'ffplay -rtsp_transport tcp ' + url;
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(action === 'url' ? 'URL copied' : 'FFplay command copied');
+    } catch { window.prompt('Copy this text', text); }
+    return;
+  }
+  if (!online || card.pending) return;
+  if (action === 'delete' && !confirm('Delete stream ' + streamId + ' and disconnect its players?')) return;
+  if (action === 'toggle') action = mounted ? 'stop' : 'start';
+  const data = { streamId };
+  if (action === 'fault') {
+    data.durationMs = remainingMs ? 0 : Number($('.duration', card.el).value);
+    data.every = Number($('.kind', card.el).value);
+  }
+  card.pending = true;
+  buttons(card);
+  try { await post('source/' + action, data); }
+  catch (error) { notify(error.message); }
+  finally { card.pending = false; buttons(card); }
 }
 
-const sourceEvents = new EventSource("/api/events");
+function buttons(card) {
+  const { el, source: s } = card;
+  const locked = !online || card.pending;
+  const fault = $('[data-action=fault]', el);
+  $('[data-action=toggle]', el).disabled = locked;
+  $('[data-action=delete]', el).disabled = locked;
+  fault.disabled = locked || !['fault', 'live'].includes(s.state) || !s.pushed;
+  fault.textContent = s.remainingMs ? 'Recover now · ' + (s.remainingMs / 1000).toFixed(1) + 's' : 'Inject fault';
+  for (const select of el.querySelectorAll('select')) select.disabled = locked || !!s.remainingMs;
+}
 
-sourceEvents.addEventListener("source-created", event =>
-{
-    const data = JSON.parse(event.data);
+function makeCard(source) {
+  const el = $('#source').content.firstElementChild.cloneNode(true);
+  const card = { el, source, samples: [], pending: false, lastPreview: -1 };
+  $('h2', el).textContent = 'Stream ' + String(source.streamId).padStart(2, '0');
+  $('.meta', el).textContent = source.resolution.replace('x', ' × ') + '   ·   H.264   ·   30 FPS';
+  $('code', el).textContent = source.url;
+  el.onclick = event => {
+    const button = event.target.closest('button');
+    if (button) command(card, button.dataset.action);
+  };
+  $('#list').append(el);
+  cards.set(source.streamId, card);
+  return card;
+}
 
-    const card =
-        document.querySelector(
-            `[data-request-id="${data.requestId}"]`
-        );
+function update(source, now) {
+  const card = cards.get(source.streamId) || makeCard(source);
+  const { el, samples } = card;
+  card.source = source;
+  const state = $('.state', el);
+  state.textContent = labels[source.state];
+  state.className = 'pill state ' + source.state;
+  const hint = $('.hint', el);
+  const tips = {
+    ready: 'Waiting for a player. Open this URL in VLC or run the FFplay command to start encoding.',
+    stopped: 'Source unmounted. Start the stream and reconnect the player to resume.',
+    fault: source.every === 1 ? 'All input frames are paused.' : 'Skipping one in every ' + source.every + ' input frames.'
+  };
+  hint.hidden = !tips[source.state] && !source.failed;
+  hint.textContent = (tips[source.state] || '') + (source.failed ? ' Rejected pushes: ' + source.failed : '');
+  $('[data-action=toggle]', el).textContent = source.mounted ? '■  Stop' : '▶  Start';
+  buttons(card);
+  if (source.pushed !== card.lastPreview) {
+    $('img', el).src = '/api/preview/' + source.streamId + '?frame=' + source.pushed;
+    card.lastPreview = source.pushed;
+  }
+  const age = source.lastPushMs;
+  const values = {
+    input: source.generatedFps.toFixed(1), output: source.pushedFps.toFixed(1),
+    raw: source.rawMiBps.toFixed(1), drop: source.skipped.toLocaleString('en-US'),
+    age: age < 0 ? '—' : age < 1000 ? age + ' ms' : (age / 1000).toFixed(1) + ' s'
+  };
+  for (const item of el.querySelectorAll('[data-value]')) item.textContent = values[item.dataset.value];
+  samples.push({ time: now, in: source.generatedFps, out: source.pushedFps });
+  while (samples.length > 1 && samples[1].time < now - 30000) samples.shift();
+  draw($('canvas', el), samples, now);
+}
 
-    if (!(card instanceof HTMLElement))
-    {
-        console.error("Source card was not found");
-        return;
-    }
-
-    const timeoutId =
-        creationTimeouts.get(data.requestId);
-
-    if (timeoutId !== undefined)
-    {
-        clearTimeout(timeoutId);
-        creationTimeouts.delete(data.requestId);
-    }
-
-    card.dataset.streamId =
-        String(data.streamId);
-
-    setSourceCardState(
-        card,
-        "CREATED"
-    );
-
-    const footer =
-        card.querySelector(".source-card-footer");
-
-    if (footer instanceof HTMLElement)
-    {
-        footer.textContent =
-            "RTSP mount point: " + data.mountPoint;
-    }
-
-    statusText.textContent =
-        "Status: source #" +
-        data.streamId +
-        " created";
+const events = new EventSource('/api/events');
+events.addEventListener('statistics-updated', event => {
+  const { streams, limit, rtspPort } = JSON.parse(event.data);
+  const now = performance.now();
+  online = true;
+  link.className = 'pill live';
+  link.textContent = 'Connected';
+  $('#address').textContent = '127.0.0.1:' + rtspPort;
+  $('#new').disabled = streams.length >= limit;
+  $('#empty').hidden = !!streams.length;
+  $('#count').textContent = streams.length + ' / ' + limit + ' sources';
+  const ids = new Set(streams.map(s => s.streamId));
+  for (const [id, card] of cards) {
+    if (!ids.has(id)) { card.el.remove(); cards.delete(id); }
+  }
+  for (const source of streams) update(source, now);
 });
-
-
-sourceEvents.addEventListener("source-deleted", event =>
-{
-    const data = JSON.parse(event.data);
-
-    const card =
-        document.querySelector(
-            `[data-stream-id="${data.streamId}"]`
-        );
-
-    if (!(card instanceof HTMLElement))
-    {
-        console.error("Source card was not found");
-        return;
-    }
-
-    card.remove();
-
-    statusText.textContent =
-        "Status: source #" +
-        data.streamId +
-        " deleted";
-});
-
-sourceEvents.addEventListener("source-creation-failed", event => {
-    // найти карточку по requestId
-    // отменить таймер
-    // поставить ERROR
-    // показать reason
-});
-
-sourceEvents.addEventListener("source-started", event =>
-{
-    const data = JSON.parse(event.data);
-
-    const card =
-        document.querySelector(
-            `[data-stream-id="${data.streamId}"]`
-        );
-
-    if (!(card instanceof HTMLElement))
-    {
-        console.error("Source card was not found");
-        return;
-    }
-
-    const timeoutId =
-        startTimeouts.get(data.streamId);
-
-    if (timeoutId !== undefined)
-    {
-        clearTimeout(timeoutId);
-        startTimeouts.delete(data.streamId);
-    }
-
-    setSourceCardState(card, "RUNNING");
-
-    const footer =
-        card.querySelector(".source-card-footer");
-
-    if (footer instanceof HTMLElement)
-    {
-        footer.textContent = "Поток запущен";
-    }
-
-    statusText.textContent =
-        "Status: source #" +
-        data.streamId +
-        " running";
-
-    const runOrStopButton = card.querySelector(".source-start-button");
-    const deleteSourceButton = card.querySelector(".source-delete-button");
-
-    if (runOrStopButton instanceof HTMLButtonElement)
-    {
-        runOrStopButton.textContent = "Остановить";
-        runOrStopButton.disabled = false;
-    }
-
-    if (deleteSourceButton instanceof HTMLButtonElement)
-    {
-        deleteSourceButton.disabled = false;
-    }
-});
-
-
-sourceEvents.addEventListener("source-removed", event =>
-{
-    const data = JSON.parse(event.data);
-
-    const card = document.querySelector(
-            `[data-stream-id="${data.streamId}"]`
-        );
-
-    if (!(card instanceof HTMLElement))
-    {
-        console.error("Source card was not found");
-        return;
-    }
-
-    card.remove();
-
-    const footer = card.querySelector(".source-card-footer");
-
-    if (footer instanceof HTMLElement)
-    {
-        footer.textContent = "Поток удален";
-    }
-
-    statusText.textContent =
-        "Status: source #" +
-        data.streamId +
-        " removed";
-
-});
-
-sourceEvents.addEventListener("statistics-updated", event =>
-{
-    const data = JSON.parse(event.data);
-
-    const card = document.querySelector(`[data-stream-id="${data.streamId}"]`);
-
-    if (!(card instanceof HTMLElement))
-    {
-        console.error("Source card was not found");
-        return;
-    }
-
-    
-
-    statusText.textContent ="Status: source #" + data.streamId + " statistics-updated";
-
-});
-
-addSourceCard.addEventListener("click", openSourceCreationPanel);
-sourceModeToggle.addEventListener("change", updateSourceModeView);
-startButton.addEventListener("click", compileSettingsAndSendToStart);
-
-updateSourceModeView();
+events.onerror = () => {
+  online = false;
+  link.className = 'pill fault';
+  link.textContent = 'Reconnecting';
+  $('#new').disabled = true;
+  for (const card of cards.values()) buttons(card);
+};

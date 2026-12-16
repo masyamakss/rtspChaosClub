@@ -35,3 +35,6 @@ Thumbs.db
 
 out/
 __pycache__/
+.venv/
+/dashboard.png
+/failure.png

@@ -1,77 +1,104 @@
-<!DOCTYPE html>
-
-<html lang="ru">
+<!doctype html>
+<html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <link rel="stylesheet" href="/styles.css">
-    <title>rtspChaosClub</title>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rtspChaosClub · Stream lab</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script defer src="/app.js"></script>
 </head>
-
 <body>
-    <h1>RTSP Chaos Club</h1>
-
-    <nav class="main-nav">
-        <a href="/">Управление</a>
-        <a href="/monitor">Мониторинг</a>
-    </nav>
-
-    <div id="sourcesContainer" class="sources-container">
-        <button id="addSourceCard" class="add-source-card" type="button">
-            <span class="add-source-icon">+</span>
-            <span>Добавить источник</span>
-        </button>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="/">
+        <svg width="32" height="34" viewBox="0 0 32 34" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linejoin="round" aria-hidden="true">
+          <path d="M16 2 29 9.5V24.5L16 32 3 24.5V9.5ZM3 9.5 16 17 29 9.5M16 17V32"/><path d="M9.5 6 22.5 13.3V20.8L16 24.5 9.5 20.8V13.3L22.5 6"/>
+        </svg>rtspChaosClub
+      </a>
+      <span class="pill" id="link" role="status">Connecting</span>
+      <a id="mode" href="/monitor" target="_blank" rel="noopener">Open monitor ↗</a>
     </div>
-
-    <section id="sourceCreationPanel" class="panel hidden">
-        <h2>Source</h2>
-
-        <div class="source-toggle-row">
-            <span>Generated video</span>
-
-            <label class="switch">
-                <input id="sourceModeToggle" type="checkbox">
-                <span class="slider"></span>
-            </label>
-
-            <span>File video</span>
-        </div>
-
-        <div id="syntheticSettings" class="settings-block">
-            <h3>Generated video setting</h3>
-
-            <label>
-                Resolution:
-                <select id="resolutionSelect">
-                    <option value="1280x720">1280x720</option>
-                    <option value="1920x1080">1920x1080</option>
-                </select>
-            </label>
-
-            <label>
-                Cube speed:
-                <input id="cubeSpeedInput" type="range" min="0" max="100" value="50">
-            </label>
-
-            <label>
-                Background speed:
-                <input id="backgroundSpeedInput" type="range" min="0" max="100" value="50">
-            </label>
-        </div>
-
-        <div id="fileSettings" class="settings-block hidden">
-            <h3>File video settings</h3>
-
-            <label>
-                Video file:
-                <input id="videoFileInput" type="file" accept="video/*">
-            </label>
-        </div>
-
-        <button id="startButton" type="button">Создать источник</button>
+  </header>
+  <main class="wrap">
+    <div class="bar title">
+      <div>
+        <h1 id="heading">Stream lab</h1>
+        <p id="subtitle">Synthetic H.264 sources on <code id="address">loopback</code></p>
+      </div>
+      <button class="primary edit" id="new" disabled>＋ &nbsp;New source</button>
+    </div>
+    <section id="empty" hidden>
+      <span class="empty-icon">▷</span>
+      <h2>No sources yet</h2>
+      <p class="edit">Start a 640 × 360 test stream, then open its URL in VLC or FFplay.</p>
+      <button class="primary edit" id="demo">Start demo</button>
     </section>
-
-    <p id="statusText">Status: idle</p>
-
-    <script src="/app.js"></script>
+    <div id="list"></div>
+    <footer><span>RTSP over TCP &amp; UDP</span><span id="count"></span></footer>
+  </main>
+  <dialog id="dialog" aria-labelledby="create-title">
+    <form id="create">
+      <div class="bar"><h2 id="create-title">New synthetic source</h2><button class="plain" id="cancel" type="button" aria-label="Close">✕</button></div>
+      <label>Resolution<select name="resolution">
+        <option>320x180</option><option selected>640x360</option><option>1280x720</option><option>1920x1080</option>
+      </select></label>
+      <label>Rotation (rad/s)<input name="cubeSpeed" type="number" step="0.1" min="0" max="100" required value="1.2"></label>
+      <label>Background motion (px/s)<input name="backgroundSpeed" type="number" min="0" max="100" required value="36"></label>
+      <label class="bar"><input type="checkbox" name="start" checked> Mount immediately</label>
+      <button class="primary" type="submit">Create source</button>
+      <p id="form-error" role="alert"></p>
+    </form>
+  </dialog>
+  <div id="notice" role="status" hidden></div>
+  <template id="source">
+    <article>
+      <div class="bar top">
+        <h2></h2><span class="pill state"></span>
+        <span class="meta"></span>
+        <div class="bar right edit">
+          <button data-action="toggle"></button>
+          <button data-action="delete" title="Delete source" aria-label="Delete source">
+            <svg width="16" height="16" viewBox="0 0 16 16" stroke="currentColor" fill="none" stroke-linecap="round" stroke-width="1.3" aria-hidden="true"><path d="M2 4H14M6 4V2H10V4M3.5 4 4.5 14H11.5L12.5 4M7 7V11M9 7V11"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="bar endpoint">
+        <code></code>
+        <button data-action="url">Copy URL</button>
+        <button data-action="ffplay">Copy FFplay command</button>
+      </div>
+      <p class="hint" hidden></p>
+      <div class="visuals">
+        <div class="preview"><img alt="Synthetic BGR frame before encoding" width="320" height="180"><span>Source frame</span></div>
+        <div class="plot">
+          <div class="bar"><strong>Frame rate</strong><small>FPS</small><span class="legend gen">Generated</span><span class="legend push">Pushed</span></div>
+          <canvas role="img" aria-label="Generated and pushed frames per second over the last 30 seconds"></canvas>
+        </div>
+      </div>
+      <dl>
+        <div><dt>Input FPS</dt><dd data-value="input"></dd></div>
+        <div><dt>Pushed FPS</dt><dd data-value="output"></dd></div>
+        <div><dt>Raw MiB/s</dt><dd data-value="raw"></dd></div>
+        <div><dt>Skipped</dt><dd data-value="drop"></dd></div>
+        <div><dt>Last push</dt><dd data-value="age"></dd></div>
+      </dl>
+      <div class="bar controls edit">
+        <strong>Fault injection</strong>
+        <select aria-label="Fault type" class="kind">
+          <option value="1">Pause all frames</option>
+          <option value="2">Skip every 2nd frame</option>
+          <option value="3">Skip every 3rd frame</option>
+          <option value="5">Skip every 5th frame</option>
+        </select>
+        <select aria-label="Duration" class="duration">
+          <option value="1000">1 sec</option>
+          <option value="3000" selected>3 sec</option>
+          <option value="5000">5 sec</option>
+          <option value="10000">10 sec</option>
+        </select>
+        <button data-action="fault" class="warn">Inject fault</button>
+      </div>
+    </article>
+  </template>
 </body>
 </html>
