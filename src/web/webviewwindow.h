@@ -1,7 +1,7 @@
 #ifndef WEBVIEWWINDOW_H
 #define WEBVIEWWINDOW_H
 
-#pragma once 
+#pragma once
 
 #include "webview/webview.h"
 #include "embeddedresources.h"

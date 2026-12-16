@@ -37,7 +37,7 @@ def exercise(page, context, url, stack):
         expect(page.locator(".state.fault")).to_be_visible()
         expect(monitor.locator(".state.fault")).to_be_visible()
         expect(page.locator(".state.live")).to_be_visible(timeout=9000)
-    page.wait_for_timeout(11700)
+    page.wait_for_timeout(11300)
     assert receiver.poll() is None
     assert float(page.locator('[data-value="output"]').inner_text()) > 0
     assert int(page.locator('[data-value="drop"]').inner_text()) > 0

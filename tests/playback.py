@@ -66,6 +66,17 @@ def decoded(pipe):
     raise AssertionError("No decoded 320x180 frame")
 
 
+def drain(pipe):
+    # Discard decoded frames queued before a blackout, so a later successful
+    # read cannot be satisfied by our own backlog.
+    os.set_blocking(pipe.fileno(), False)
+    try:
+        while pipe.read(65536):
+            pass
+    finally:
+        os.set_blocking(pipe.fileno(), True)
+
+
 def disconnected(player):
     # Read any final frames and require EOF without signalling the decoder.
     player.communicate(timeout=5)
@@ -132,12 +143,18 @@ def test():
             decoded(process.stdout)
         for tab in tabs:
             next_state(tab, "live")
-        action("fault", durationMs=1300)
+        sibling = request("/api/sources", {"resolution": "320x180", "start": True}, 201)
+        other = sp.Popen(decoder(sibling["url"]), stdout=sp.PIPE, bufsize=0)
+        stack.callback(stop, other)
+        decoded(other.stdout)
+        action("fault", durationMs=1500)
         wait_for(lambda: metrics()["skipped"] >= 5)
         paused = metrics()
         assert paused["state"] == "fault", paused
         time.sleep(0.25)
         assert metrics()["pushed"] == paused["pushed"]
+        for player in players:
+            drain(player.stdout)
         wait_for(lambda: metrics()["pushed"] > paused["pushed"] + 3)
         assert metrics()["state"] == "live"
         for player in players:
@@ -161,8 +178,22 @@ def test():
         disconnected(again)
         cannot_open(url)
         action("start", 404)
+        # Unmounting stream 1 must leave stream 2 and its TCP session alone.
+        drain(other.stdout)
+        decoded(other.stdout)
+        request("/api/source/delete", {"streamId": sibling["streamId"]})
+        disconnected(other)
         assert request("/api/sources")["streams"] == []
-        print("Two decoders, two event streams, blackout, partial loss, restart and removal passed")
+        print("Two mounts, three decoders, two event streams, timed faults and isolation passed")
+
+    # A finite player sends TEARDOWN. Verify that a new player can start on
+    # the same mount without an explicit HTTP stop/start cycle.
+    fresh = request("/api/sources", {"start": True, "resolution": "320x180"}, 201)
+    for _ in range(2):
+        sample = sp.run(decoder(fresh["url"], 6), capture_output=True, timeout=8, check=True)
+        assert sum(line.startswith(b"0,") for line in sample.stdout.splitlines()) == 6
+        wait_for(lambda: request("/api/sources")["streams"][0]["state"] == "ready")
+    print("Clean RTSP disconnect and reconnect passed")
 
 
 if __name__ == "__main__":
