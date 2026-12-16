@@ -1,7 +1,7 @@
 """Black-box test. All ports are ephemeral, all media stays on loopback."""
 import json
 import os
-import selectors
+import threading
 import subprocess as sp
 import sys
 import time
@@ -46,41 +46,39 @@ def next_state(events, state):
 
 def decoder(url, frames=0):
     args = ["ffmpeg", "-nostdin", "-loglevel", "error", "-rtsp_transport", "tcp",
-            "-analyzeduration", "200000", "-probesize", "32768", "-i", url,
+            "-threads", "1", "-analyzeduration", "200000", "-probesize", "32768", "-i", url,
             "-map", "0:v:0", "-threads", "1"]
     if frames:
         args += ["-frames:v", str(frames)]
     return args + ["-f", "framemd5", "-"]
 
 
-def decoded(pipe):
-    with selectors.DefaultSelector() as selector:
-        selector.register(pipe, selectors.EVENT_READ)
-        while selector.select(timeout=6):
-            line = pipe.readline()
-            if not line:
-                break
-            if line.startswith(b"0,"):
-                assert b"86400," in line, line  # 320x180, I420
-                return line
-    raise AssertionError("No decoded 320x180 frame")
+class Player:
+    """Drain framemd5 continuously so the test cannot backpressure a player."""
 
+    def __init__(self, stack, url):
+        self.process = sp.Popen(decoder(url), stdout=sp.PIPE)
+        stack.callback(stop, self.process)
+        self.received = threading.Event()
+        self.reader = threading.Thread(target=self.consume, daemon=True)
+        self.reader.start()
+        self.next_frame()
 
-def drain(pipe):
-    # Discard decoded frames queued before a blackout, so a later successful
-    # read cannot be satisfied by our own backlog.
-    os.set_blocking(pipe.fileno(), False)
-    try:
-        while pipe.read(65536):
-            pass
-    finally:
-        os.set_blocking(pipe.fileno(), True)
+    def consume(self):
+        for line in self.process.stdout:
+            if line.startswith(b"0,") and b"86400," in line:  # 320x180, I420
+                self.received.set()
 
+    def next_frame(self):
+        self.received.clear()
+        if not self.received.wait(8):
+            raise AssertionError(("No fresh decoded 320x180 frame", self.process.poll(),
+                                  request("/api/sources")))
 
-def disconnected(player):
-    # Read any final frames and require EOF without signalling the decoder.
-    player.communicate(timeout=5)
-    assert player.returncode is not None
+    def disconnected(self):
+        self.process.wait(timeout=5)
+        self.reader.join(timeout=1)
+        assert not self.reader.is_alive()
 
 
 def cannot_open(url):
@@ -135,31 +133,21 @@ def test():
             next_state(tab, "ready")
         action("fault", 409, durationMs=1000)
         action("fault", 400, durationMs=30001)
-        players = []
-        for _ in range(2):
-            process = sp.Popen(decoder(url), stdout=sp.PIPE, bufsize=0)
-            stack.callback(stop, process)
-            players.append(process)
-            decoded(process.stdout)
+        players = [Player(stack, url) for _ in range(2)]
         for tab in tabs:
             next_state(tab, "live")
         sibling = request("/api/sources", {"resolution": "320x180", "start": True}, 201)
-        other = sp.Popen(decoder(sibling["url"]), stdout=sp.PIPE, bufsize=0)
-        stack.callback(stop, other)
-        decoded(other.stdout)
+        other = Player(stack, sibling["url"])
         action("fault", durationMs=1500)
         wait_for(lambda: metrics()["skipped"] >= 5)
         paused = metrics()
         assert paused["state"] == "fault", paused
         time.sleep(0.25)
         assert metrics()["pushed"] == paused["pushed"]
-        for player in players:
-            drain(player.stdout)
         wait_for(lambda: metrics()["pushed"] > paused["pushed"] + 3)
         assert metrics()["state"] == "live"
         for player in players:
-            assert player.poll() is None
-            decoded(player.stdout)
+            player.next_frame()
         action("fault", every=3, durationMs=3000)
         baseline = metrics()
         wait_for(lambda: metrics()["skipped"] > baseline["skipped"] + 2)
@@ -167,22 +155,19 @@ def test():
         action("fault", durationMs=0)
         action("stop")
         for player in players:
-            disconnected(player)
+            player.disconnected()
         action("stop")
         cannot_open(url)
         action("start")
-        again = sp.Popen(decoder(url), stdout=sp.PIPE, bufsize=0)
-        stack.callback(stop, again)
-        decoded(again.stdout)
+        again = Player(stack, url)
         action("delete")
-        disconnected(again)
+        again.disconnected()
         cannot_open(url)
         action("start", 404)
         # Unmounting stream 1 must leave stream 2 and its TCP session alone.
-        drain(other.stdout)
-        decoded(other.stdout)
+        other.next_frame()
         request("/api/source/delete", {"streamId": sibling["streamId"]})
-        disconnected(other)
+        other.disconnected()
         assert request("/api/sources")["streams"] == []
         print("Two mounts, three decoders, two event streams, timed faults and isolation passed")
 
@@ -198,7 +183,7 @@ def test():
 
 if __name__ == "__main__":
     server = sp.Popen([sys.argv[1], "--headless", "--http-port", "0", "--rtsp-port", "0"],
-                      stdout=sp.PIPE, text=True, env={**os.environ, "G_DEBUG": "fatal-criticals"})
+                      stdout=sp.PIPE, text=True, env={**os.environ, "G_DEBUG": "fatal-criticals", "GST_DEBUG": "rtsp*:3"})
     try:
         line = server.stdout.readline().strip()
         assert line.startswith("Dashboard http://127.0.0.1:"), line

@@ -87,6 +87,11 @@ RtspServer::RtspServer(int requested) {
     checkPlugins();
     context_ = g_main_context_new();
     server_ = gst_rtsp_server_new();
+    // Separate client dispatch loops prevent a blocking DESCRIBE on one
+    // mount from stalling an unrelated client's RTSP control messages.
+    auto* pool = gst_rtsp_server_get_thread_pool(server_);
+    gst_rtsp_thread_pool_set_max_threads(pool, StreamController::limit);
+    g_object_unref(pool);
     gst_rtsp_server_set_address(server_, "127.0.0.1");
     gst_rtsp_server_set_service(server_, std::to_string(requested).c_str());
     if (!gst_rtsp_server_attach(server_, context_)) {
