@@ -64,4 +64,4 @@ The [Linux workflow](.github/workflows/ci.yml) runs the browser check separately
 
 ## Project history
 
-This is a personal engineering project. The [original prototype](https://github.com/masyamakss/rtspChaosClub/tree/5c8d4a804049877062db620e4b847cabfdfb147d) introduced the renderer, GStreamer server and web controls. The lifecycle refactor, fault controls, dashboard and automated tests were developed with AI assistance.
+This is a personal engineering project. The [original prototype](https://github.com/masyamakss/rtspChaosClub/tree/5c8d4a804049877062db620e4b847cabfdfb147d) introduced the renderer, GStreamer server and web controls. Later work improved stream lifecycle management and added fault controls, a monitoring dashboard and automated tests.
